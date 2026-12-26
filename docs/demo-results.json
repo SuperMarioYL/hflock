@@ -1,13 +1,14 @@
 {
   "schema": 1,
-  "source_revision": "2508103c3bb2c2cb9bb97c7028be93522a5dea26",
-  "scope": "Nine small metadata files served from the bundled Hugging Face fixture on loopback, downloaded and SHA256-hashed; no real model weights or remote mirror uploads.",
+  "version": "0.5.0",
+  "source_revision": "d14f96787467827960f08b629b30fd863a92f011",
+  "scope": "Offline full flow: init resolves deepseek-ai/DeepSeek-V3@v3.0 from the bundled Hugging Face fixture; sync downloads and uploads the three pinned metadata files to local Gitee AI (bare git repos) and ModelScope (REST mock) stand-ins; verify re-downloads and checks the manifest baseline; list reports mirror/hash status. No real model weights, network or platform tokens are used.",
   "steps": [
     {
       "label": "Recorded run",
-      "body": "Nine small metadata files served from the bundled Hugging Face fixture on loopback, downloaded and SHA256-hashed; no real model weights or remote mirror uploads.",
-      "command": "python3 examples/presentation-demo.py",
-      "output": "source: local fixture; uploaded files: 0\ndeepseek-ai/DeepSeek-V3 config.json 146 b6c28b2ff63b535e4c3f1bac57c7da944ca8c098fbfab51befbd67d8b1ce59c7\ndeepseek-ai/DeepSeek-V3 generation_config.json 72 6d9c0a68128352b855b24b93d26cc6cb682de94fbe3bd5476cc548d76fbde572\ndeepseek-ai/DeepSeek-V3 tokenizer.json 121 2d162ff88f4721aaab432337fe7684c99b524f7b9ed12a96bac105471a8cdec0\nQwen/Qwen3-235B-A22B config.json 136 477797cbaa2e203b12b887f4dd0d50837f1083fb8c96614c60dc0a68e341ba51\nQwen/Qwen3-235B-A22B generation_config.json 72 6bdf409035dea3029e9f60144e1456598aa47d837381c524b441708ccafcb798\nQwen/Qwen3-235B-A22B tokenizer.json 118 8a9ebf95154a697efaf420257b2b31d198c8e81b840012f2aa170b38c6771677\nTHUDM/glm-4-9b-chat config.json 133 1227daa941278aa954f4e005cb4eed01af781ed2af76e539021fabb2faf34129\nTHUDM/glm-4-9b-chat generation_config.json 72 e06ed109d9bfa5faf7f3fedc0cc895d1fde272744ec9df0ccb13286fb28ce8ab\nTHUDM/glm-4-9b-chat tokenizer.json 117 35f88f9c371cb02c189d4f02a433629e028fc0f4f18f7d420ead0fef653edd2e\nhashed files: 9"
+      "body": "Offline full flow: init resolves deepseek-ai/DeepSeek-V3@v3.0 from the bundled Hugging Face fixture; sync downloads and uploads the three pinned metadata files to local Gitee AI (bare git repos) and ModelScope (REST mock) stand-ins; verify re-downloads and checks the manifest baseline; list reports mirror/hash status. No real model weights, network or platform tokens are used.",
+      "command": "bash examples/demo.sh",
+      "output": "$ go build -o hflock ./cmd/hflock\n\n$ ./hflock init deepseek-ai/DeepSeek-V3 --revision v3.0\npinned deepseek-ai/DeepSeek-V3@801fbdff1a360d2ee357a688bbb92d461e3c50a3 (3 file pattern(s)) -> weights.lock.yaml\n\n$ ./hflock sync weights.lock.yaml --gitee-base \"$HFLOCK_GITEE_BASE\" --modelscope-base \"$HFLOCK_MODELSCOPE_BASE\"\nsynced 3 file(s) from 1 weight(s) to gitee-ai+modelscope; manifest -> weights.lock.manifest.json\n\n$ ./hflock verify weights.lock.yaml --manifest verify.manifest.json --check weights.lock.manifest.json\nverified 3 file(s) from 1 weight(s); manifest -> verify.manifest.json\ncheck passed: 3 entries match weights.lock.manifest.json\n\n$ ./hflock list weights.lock.yaml\nREPO                     REVISION                                  PINS  HASHED  MIRRORS                                                              STATUS\ndeepseek-ai/DeepSeek-V3  801fbdff1a360d2ee357a688bbb92d461e3c50a3  3     3       gitee-ai:deepseek-ai/DeepSeek-V3,modelscope:deepseek-ai/DeepSeek-V3  verified"
     }
   ]
 }

@@ -1,6 +1,6 @@
 {
   "name": "hflock",
-  "tagline": "Give downloaded model files a checkable manifest.",
+  "tagline": "Mirror model weights from Hugging Face to Gitee AI / ModelScope with a checkable hash manifest.",
   "architecture": {
     "title": "How hflock works",
     "nodes": [
@@ -40,19 +40,19 @@
     "title": "From input to a useful result",
     "steps": [
       {
-        "title": "Read lockfile",
-        "detail": "Three fixture repositories"
+        "title": "Pin a revision",
+        "detail": "init resolves repo@v3.0 to a commit sha"
       },
       {
-        "title": "Download locally",
-        "detail": "Nine metadata files"
+        "title": "Mirror and hash",
+        "detail": "sync downloads, uploads, hashes"
       },
       {
-        "title": "Hash and record",
-        "detail": "Size and SHA256 per file"
+        "title": "Verify and list",
+        "detail": "verify --check diffs the baseline"
       }
     ],
-    "result": "Nine fixture files produce nine SHA256 entries; no mirror upload is attempted."
+    "result": "Three pinned metadata files are mirrored to local stand-ins, re-hashed and checked against the baseline manifest."
   },
   "integrations": {
     "title": "Supported input and output routes",
@@ -66,12 +66,20 @@
         "detail": "Download source"
       },
       {
+        "title": "ModelScope REST",
+        "detail": "Mirror upload"
+      },
+      {
+        "title": "Gitee AI git push",
+        "detail": "Mirror upload"
+      },
+      {
         "title": "Loopback fixture",
         "detail": "Offline reproduction"
       },
       {
         "title": "JSON manifest",
-        "detail": "SHA256 and byte counts"
+        "detail": "SHA256, sizes and mirrors"
       }
     ]
   }

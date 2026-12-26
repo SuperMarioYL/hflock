@@ -39,6 +39,12 @@ All notable changes to hflock are documented here. The format follows
 - README.md and README.en.md state the immutable-commit resume rule and the
   single-revision-per-repo mirror rule; the website metadata is refreshed for
   v0.5.0.
+- The offline demo now runs the full init → sync → verify --check → list flow
+  against local Hugging Face, Gitee AI and ModelScope stand-ins
+  (`examples/demo_env.py`). `docs/demo.tape`, `assets/demo.gif` and
+  `assets/demo.cast` are re-recorded from that flow, and
+  `docs/demo-results.json` records its command and output. `hflock sync --help`
+  states the immutable-commit resume rule.
 
 ## [0.4.0] - 2026-11-23
 

@@ -5,8 +5,8 @@ import argparse
 import json
 import math
 import random
+import re
 import shutil
-import textwrap
 from html import escape
 from pathlib import Path
 
@@ -17,6 +17,51 @@ def local(value):
         if isinstance(value, dict)
         else str(value or "")
     )
+
+
+def _split_after(text, marks):
+    parts, start = [], 0
+    for i, ch in enumerate(text):
+        if ch in marks and i + 1 < len(text):
+            parts.append(text[start : i + 1])
+            start = i + 1
+    parts.append(text[start:])
+    return parts
+
+
+def wrap_text(value, width, size):
+    """Wrap without truncating or breaking words; long paths split at / or . only."""
+    max_chars = max(8, int(width / (size * 0.57)))
+    text = local(value)
+    tokens, pos = [], 0
+    for match in re.finditer(r"\S+", text):
+        tokens.append((text[pos : match.start()], match.group()))
+        pos = match.end()
+    lines, line = [], ""
+    for gap, word in tokens:
+        sep = gap if line else ""
+        if len(line) + len(sep) + len(word) <= max_chars:
+            line += sep + word
+            continue
+        if line:
+            lines.append(line)
+            line = ""
+        if len(word) <= max_chars:
+            line = word
+            continue
+        for segment in _split_after(word, "/"):
+            pieces = _split_after(segment, ".") if len(segment) > max_chars else [segment]
+            for piece in pieces:
+                if not line:
+                    line = piece
+                elif len(line) + len(piece) <= max_chars:
+                    line += piece
+                else:
+                    lines.append(line)
+                    line = piece
+    if line:
+        lines.append(line)
+    return lines or [""]
 
 
 def render(repo):
@@ -48,11 +93,8 @@ def render(repo):
                 f'{anchor}" font-weight="{weight}">{escape(local(s))}</text>'
             )
 
-        def para(x, y, s, width, size=18, color="muted", limit=3, anchor="start"):
-            rows = textwrap.wrap(local(s), max(8, int(width / (size * 0.57)))) or [""]
-            if len(rows) > limit:
-                rows = rows[:limit]
-                rows[-1] = rows[-1].rstrip(".") + "…"
+        def para(x, y, s, width, size=18, color="muted", anchor="start"):
+            rows = wrap_text(s, width, size)
             return "".join(
                 txt(x, y + i * size * 1.4, t, size, color, anchor) for i, t in enumerate(rows)
             )
@@ -77,8 +119,8 @@ def render(repo):
                     f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="12" fill="'
                     f'''{p["panel"]}" stroke="{p["line"]}"/>'''
                 )
-                + para(x + 18, y + 31, title, w - 36, 21, "ink", 2)
-                + para(x + 18, y + 83, detail, w - 36, 17, "muted", 2)
+                + para(x + 18, y + 31, title, w - 36, 21, "ink")
+                + para(x + 18, y + 83, detail, w - 36, 17, "muted")
             )
 
         def particles(cx, cy, rx, ry, count=360):
@@ -171,7 +213,6 @@ def render(repo):
                 340 if mobile else 530,
                 21 if mobile else 24,
                 "ink",
-                3,
             )
             pts = [
                 (cx - rx * 0.65, cy + ry * 0.4),
@@ -196,7 +237,6 @@ def render(repo):
                 344 if mobile else 900,
                 25 if mobile else 30,
                 "ink",
-                2,
             )
             coords = (
                 [(28, 130 + i * 145, 344) for i in range(len(nodes))]
@@ -237,7 +277,17 @@ def render(repo):
             )
             # Ordered operation, with observed result held in a stable footer.
             steps = facts["process"]["steps"]
-            h = 220 + len(steps) * 155 if mobile else 465
+            result = facts["process"]["result"]
+            if mobile:
+                footer_y = 155 + len(steps) * 155
+                result_rows = wrap_text(result, 344, 18)
+                h = max(
+                    220 + len(steps) * 155,
+                    round(footer_y + (len(result_rows) - 1) * 18 * 1.4 + 34),
+                )
+            else:
+                footer_y = 379
+                h = 465
             b = txt(28 if mobile else 44, 44, "PROCESS / FROM INPUT TO RESULT", 13, "muted") + para(
                 28 if mobile else 44,
                 84,
@@ -245,7 +295,6 @@ def render(repo):
                 344 if mobile else 900,
                 25 if mobile else 30,
                 "ink",
-                2,
             )
             if mobile:
                 for i, s in enumerate(steps):
@@ -253,7 +302,7 @@ def render(repo):
                     if i < len(steps) - 1:
                         b += line(f"M200 {y + 122}V{y + 155}")
                     b += card(28, y, 344, f"{i + 1:02}  " + s["title"], s["detail"])
-                b += para(28, h - 65, facts["process"]["result"], 344, 18, "highlight", 2)
+                b += para(28, footer_y, result, 344, 18, "highlight")
             else:
                 cw = (912 - (len(steps) - 1) * 24) / len(steps)
                 for i, s in enumerate(steps):
@@ -261,7 +310,7 @@ def render(repo):
                     if i < len(steps) - 1:
                         b += line(f"M{x + cw} 237H{x + cw + 24}")
                     b += card(x, 176, cw, f"{i + 1:02}  " + s["title"], s["detail"])
-                b += para(44, 379, facts["process"]["result"], 900, 20, "highlight", 2)
+                b += para(44, footer_y, result, 900, 20, "highlight")
             save(
                 "process",
                 w,
@@ -281,7 +330,6 @@ def render(repo):
                 344 if mobile else 900,
                 25 if mobile else 30,
                 "ink",
-                2,
             )
             if mobile:
                 b += (
@@ -333,15 +381,19 @@ def render(repo):
         for i, step in enumerate(record["steps"]):
             label = local(site["demo"]["steps"][i]["label"])
             body = local(site["demo"]["steps"][i]["body"])
+            body_rows = wrap_text(body, 688, 19)
+            divider_y = round(148 + (len(body_rows) - 1) * 19 * 1.4 + 32)
+            command_y = divider_y + 36
+            h = max(330, round(command_y + 40))
             b = (
                 txt(36, 44, f"DEMO / STEP {i + 1:02}", 13, "muted")
-                + para(36, 89, label, 688, 28, "ink", 2)
-                + para(36, 148, body, 688, 19, "muted", 3)
+                + para(36, 89, label, 688, 28, "ink")
+                + para(36, 148, body, 688, 19, "muted")
             )
-            b += f'<path d="M36 236H724" stroke="{p["line"]}"/>' + para(
-                36, 272, step["command"], 688, 16, "primary", 2
+            b += f'<path d="M36 {divider_y}H724" stroke="{p["line"]}"/>' + para(
+                36, command_y, step["command"], 688, 16, "primary"
             )
-            save(f"demo-{i}", 760, 330, name + " demo " + str(i + 1), body, b)
+            save(f"demo-{i}", 760, h, name + " demo " + str(i + 1), body, b)
 
     for mode in ["dark", "light"]:
         render_mode(mode)

@@ -237,3 +237,68 @@ func TestGitee_CloneDirSeparatesCollidingRepos(t *testing.T) {
 		}
 	}
 }
+
+// Regression test for the v0.4.0 false-success defect: a clean worktree
+// short-circuited before git push. After a failed push (rejected pre-receive
+// hook, transient network/auth error), HEAD was one commit ahead of origin;
+// the next UploadRepo with identical content saw a clean status and returned
+// nil without pushing, so sync recorded a mirror for bytes the remote never
+// received. UploadRepo must confirm the remote has HEAD on the clean path too.
+func TestGitee_FailedPushRetryPublishes(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not in PATH")
+	}
+	base := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(base, "o"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bare := filepath.Join(base, "o", "r.git")
+	runGit(t, base, "init", "--bare", bare)
+
+	hook := filepath.Join(bare, "hooks", "pre-receive")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatalf("write pre-receive hook: %v", err)
+	}
+
+	g := &GiteeTarget{Base: base, CloneRoot: filepath.Join(t.TempDir(), "clones")}
+	src := writeFileT(t, filepath.Join(t.TempDir(), "config.json"), `{"k":1}`)
+	files := map[string]string{"config.json": src}
+
+	if err := g.UploadRepo(context.Background(), "o/r", "v1", files); err == nil {
+		t.Fatalf("first UploadRepo must fail while the pre-receive hook rejects the push")
+	}
+	// rerun while the hook is still rejecting: the worktree is clean, but the
+	// push must still be attempted and its error returned.
+	if err := g.UploadRepo(context.Background(), "o/r", "v1", files); err == nil {
+		t.Fatalf("rerun must return the push error, not nil, while the remote rejects the push")
+	}
+	// the bare remote is still empty
+	workspace := t.TempDir()
+	if out := strings.TrimSpace(runGit(t, workspace, "--git-dir", bare, "rev-list", "--all", "--count")); out != "0" {
+		t.Fatalf("rejected pushes landed commits on the remote: %s", out)
+	}
+
+	if err := os.Remove(hook); err != nil {
+		t.Fatalf("remove pre-receive hook: %v", err)
+	}
+	// identical content again: returns nil only after the remote holds the commit
+	if err := g.UploadRepo(context.Background(), "o/r", "v1", files); err != nil {
+		t.Fatalf("UploadRepo after hook removal: %v", err)
+	}
+	if out := strings.TrimSpace(runGit(t, workspace, "--git-dir", bare, "rev-list", "--all", "--count")); out != "1" {
+		t.Fatalf("commits on the remote = %s, want 1", out)
+	}
+	checkout := filepath.Join(workspace, "checkout")
+	runGit(t, workspace, "clone", bare, checkout)
+	got, err := os.ReadFile(filepath.Join(checkout, "config.json"))
+	if err != nil || string(got) != `{"k":1}` {
+		t.Fatalf("remote file = %q err %v", got, err)
+	}
+	// a genuine repeat upload creates no new commit and still returns nil
+	if err := g.UploadRepo(context.Background(), "o/r", "v1", files); err != nil {
+		t.Fatalf("idempotent repeat UploadRepo: %v", err)
+	}
+	if out := strings.TrimSpace(runGit(t, workspace, "--git-dir", bare, "rev-list", "--all", "--count")); out != "1" {
+		t.Fatalf("commits after idempotent repeat = %s, want 1", out)
+	}
+}

@@ -129,7 +129,7 @@ go run ./cmd/hflock verify examples/weights.lock.yaml --manifest weights.lock.ma
 | 路径 | 已实现职责 |
 | --- | --- |
 | YAML | Repository/revision/file selection |
-| Hugging Face HTTP | Download source (Range 续传) |
+| Hugging Face HTTP | Download source (Range 续传，仅不可变 commit) |
 | ModelScope REST | Mirror upload（建仓 / LFS batch / commit） |
 | Gitee AI git push | Mirror upload（平台文档的 git 流程） |
 | Loopback fixture | Offline reproduction |
@@ -139,7 +139,7 @@ go run ./cmd/hflock verify examples/weights.lock.yaml --manifest weights.lock.ma
 
 - 示例计算九个小型元数据 fixture 的哈希，不是生产权重；真实镜像上传需要各平台令牌。
 - sync 已实现镜像上传：ModelScope 走其 REST API（建仓、LFS batch、预签名 PUT、commit）；Gitee AI 无 REST 上传接口，按其官方文档走 git push 流程——Gitee AI 上的大文件 LFS 推送需要操作者自行配置 gai / git-lfs。
-- 每次运行重新处理整个 pin 集，不做增量/差量同步；断点续传针对单个文件（Range 请求）。同一个 repo@revision 下的同一文件被多个 pin 覆盖时只下载一次、清单里也只记一条。
+- 每次运行重新处理整个 pin 集，不做增量/差量同步；跨运行的断点续传只对不可变的完整 commit SHA 生效，分支、标签等可变 revision 每次运行都完整重新下载。同一个 repo@revision 下的同一文件被多个 pin 覆盖时只下载一次、清单里也只记一条。Gitee AI 和 ModelScope 每个仓库只保存一个 revision，sync 遇到同一 repo 钉住多个 revision 的锁文件会在下载/上传前直接报错（verify 仍可处理）。
 - init 会按它写入的 revision 展开并校验 pin 集：glob 没有匹配任何文件时在 init 阶段就失败，而不是留下一个等到 verify/sync 才报错的锁文件。
 - 新计算的摘要记录收到的字节，不证明上游真实性；--check 只与你自己保留的基线清单比对。--check 与 --manifest 指向同一文件时会被拒绝——本次输出绝不会覆盖基线。需要复现时应使用不可变版本。
 

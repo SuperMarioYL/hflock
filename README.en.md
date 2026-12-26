@@ -131,7 +131,7 @@ The following routes are implemented in the source. Choose the input that matche
 | Route | Implemented role |
 | --- | --- |
 | YAML | Repository/revision/file selection |
-| Hugging Face HTTP | Download source (Range resume) |
+| Hugging Face HTTP | Download source (Range resume for immutable commit pins) |
 | ModelScope REST | Mirror upload (repo ensure / LFS batch / commit) |
 | Gitee AI git push | Mirror upload (the platform's documented git flow) |
 | Loopback fixture | Offline reproduction |
@@ -141,7 +141,7 @@ The following routes are implemented in the source. Choose the input that matche
 
 - The demo hashes nine small metadata fixtures, not production weights; real mirror uploads need platform tokens.
 - Mirror upload ships in sync: ModelScope via its REST API (repo ensure, LFS batch, presigned PUT, commit); Gitee AI has no REST upload API, so hflock drives the git push flow from its official docs — large LFS pushes there require the operator's own gai / git-lfs setup.
-- Every run re-processes the full pin set (no delta sync); resume is per file (Range requests). A file covered by more than one pin is downloaded once and recorded once.
+- Every run re-processes the full pin set (no delta sync). Cross-run resume applies only to immutable full commit-sha pins; mutable revisions such as branches and tags are fetched fresh each run. A file covered by more than one pin is downloaded once and recorded once. Gitee AI and ModelScope mirror one revision per repo, so sync rejects a lockfile that pins one repo at multiple revisions before downloading or uploading anything (verify still processes such a lockfile).
 - init expands and validates the pin set at the revision it writes: a glob that matches no files fails at init instead of leaving a lockfile that only fails in the next verify/sync run.
 - A newly computed digest records received bytes; it does not establish upstream authenticity — --check only diffs against a baseline manifest you retain. When --check and --manifest name the same file the run is refused, so the fresh output can never overwrite the baseline. Use immutable revisions when reproducibility matters.
 

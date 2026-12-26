@@ -34,7 +34,7 @@ const (
 // Version is the hflock tool version, kept in lockstep with the VERSION file
 // and CHANGELOG.md (asserted by version_test.go). The lockfile schema version
 // (lockfile.Version) is a separate data contract and stays 0.1.0.
-const Version = "0.4.0"
+const Version = "0.5.0"
 
 // NewRootCmd builds the hflock command tree.
 func NewRootCmd() *cobra.Command {

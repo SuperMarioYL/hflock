@@ -45,6 +45,20 @@ func (r *Runner) Run(ctx context.Context, lock *lockfile.WeightLock, outPath str
 		return nil, fmt.Errorf("sync: no source configured")
 	}
 
+	// Both mirror targets key storage by repo only (Gitee pushes one clone's
+	// HEAD, ModelScope commits to master), so a second revision of the same
+	// repo would overwrite the first at mirror HEAD while the manifest still
+	// claimed both as mirrored. Reject the lockfile before downloading or
+	// uploading anything; verify (no mirrors) still processes multi-revision
+	// lockfiles normally.
+	revisions := make(map[string]string)
+	for _, w := range lock.Weights {
+		if prev, ok := revisions[w.Repo]; ok && prev != w.Revision {
+			return nil, fmt.Errorf("sync: repo %s is pinned at multiple revisions (%s and %s): Gitee AI and ModelScope mirror one revision per repo — pin a single revision per repo", w.Repo, prev, w.Revision)
+		}
+		revisions[w.Repo] = w.Revision
+	}
+
 	// Expand every pin to its concrete file list (globs included; a pattern
 	// matching nothing is an error, same contract as verify), then dedupe the
 	// download set by physical identity. Without the dedupe, a file covered by

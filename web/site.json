@@ -11,8 +11,8 @@
   "meta": {
     "visual_style": "neon-particle",
     "demo_source": "docs/demo-results.json",
-    "content_version": "v0.4.0",
-    "generated_at": "2026-11-23"
+    "content_version": "v0.5.0",
+    "generated_at": "2026-12-27"
   },
   "hero": {
     "headline": {
@@ -114,6 +114,10 @@
       "zh": "sync 已实现镜像上传：ModelScope 走其 REST API；Gitee AI 无 REST 上传接口，按平台文档走 git push 流程——大文件 LFS 推送需要操作者自行配置 gai / git-lfs。"
     },
     {
+      "en": "Cross-run resume applies only to immutable full commit-sha pins; mutable refs such as branches and tags are fetched fresh each run. Gitee AI and ModelScope store one revision per repo, so sync rejects a lockfile that pins one repo at multiple revisions.",
+      "zh": "跨运行的断点续传只对不可变的完整 commit SHA 生效，分支、标签等可变 revision 每次运行都重新下载。Gitee AI 和 ModelScope 每个仓库只保存一个 revision，sync 会拒绝同一仓库钉住多个 revision 的锁文件。"
+    },
+    {
       "en": "A newly computed digest records received bytes; it does not establish upstream authenticity. verify --check diffs against a baseline manifest you retain, and refuses to run when --check and --manifest name the same file, so the fresh output can never overwrite the baseline. Use immutable revisions when reproducibility matters.",
       "zh": "新计算的摘要记录收到的字节，不证明上游真实性。verify --check 与你保留的基线清单比对；当 --check 与 --manifest 指向同一文件时直接拒绝运行，本次输出绝不会覆盖基线。需要复现时应使用不可变版本。"
     }
@@ -141,8 +145,8 @@
           "zh": "处理过程"
         },
         "body": {
-          "en": "The lockfile loader validates the request. The Hugging Face source resolves explicit filenames or globs and streams downloads (resumable via Range requests) through a SHA256 hasher into a local cache. The verifier writes repository, revision, path, size and digest to the manifest, and verify --check diffs a fresh run against a trusted baseline for the CI air-gap gate — refusing to write its own output over that baseline.",
-          "zh": "锁文件加载器校验请求；Hugging Face 源解析文件名或 glob，将下载流（支持 Range 断点续传）同时写入本地缓存并计算 SHA256。验证器把仓库、版本、路径、大小和摘要写入清单；verify --check 将新一次运行与可信基线比对，作为 CI 气隙门禁，并拒绝把本次输出写到基线上。"
+          "en": "The lockfile loader validates the request. The Hugging Face source resolves explicit filenames or globs and streams downloads (resumable via Range requests for immutable commit-sha pins; mutable refs are fetched fresh) through a SHA256 hasher into a local cache. The verifier writes repository, revision, path, size and digest to the manifest, and verify --check diffs a fresh run against a trusted baseline for the CI air-gap gate — refusing to write its own output over that baseline.",
+          "zh": "锁文件加载器校验请求；Hugging Face 源解析文件名或 glob，将下载流（仅对不可变 commit SHA pin 支持 Range 断点续传，可变 ref 每次重新下载）同时写入本地缓存并计算 SHA256。验证器把仓库、版本、路径、大小和摘要写入清单；verify --check 将新一次运行与可信基线比对，作为 CI 气隙门禁，并拒绝把本次输出写到基线上。"
         },
         "image": {
           "light": "/assets/presentation/process-light.svg",

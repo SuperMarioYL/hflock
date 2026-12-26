@@ -12,12 +12,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/SuperMarioYL/hflock/internal/lockfile"
 	"github.com/SuperMarioYL/hflock/internal/mirror"
+	"github.com/SuperMarioYL/hflock/internal/verify"
 )
 
 // fakeHF mimics the two HF endpoints hflock hits, keyed by
@@ -339,4 +342,357 @@ func TestSyncRun_DedupesSharedFileIdentity(t *testing.T) {
 	if len(m.Entries) != 2 {
 		t.Fatalf("entries = %d, want 2 unique files", len(m.Entries))
 	}
+}
+
+// Regression test for the v0.4.0 multi-revision mirror overwrite: both mirror
+// targets store one revision per repo (Gitee pushes one clone HEAD, ModelScope
+// commits to master), so a second revision of the same repo overwrote the
+// first at mirror HEAD while the manifest recorded both as mirrored. sync must
+// reject the lockfile before downloading or uploading anything; verify (no
+// mirrors) still processes it.
+func TestSyncRejectsMultiRevisionMirror(t *testing.T) {
+	ctx := context.Background()
+	files := map[string]string{
+		"o/r/resolve/v1/config.json": "V1",
+		"o/r/resolve/v2/config.json": "V2",
+	}
+	src := fakeHF(t, files)
+	work := t.TempDir()
+	lock := &lockfile.WeightLock{Version: lockfile.Version, Weights: []lockfile.PinnedWeight{
+		{Repo: "o/r", Revision: "v1", Files: []string{"config.json"}},
+		{Repo: "o/r", Revision: "v2", Files: []string{"config.json"}},
+	}}
+	rec := &recordingTarget{got: map[string][]byte{}}
+	out := filepath.Join(work, "manifest.json")
+	r := Runner{Source: src, Targets: []mirror.Target{rec}, WorkDir: work}
+	_, err := r.Run(ctx, lock, out)
+	if err == nil {
+		t.Fatalf("sync must reject a repo pinned at multiple revisions")
+	}
+	for _, want := range []string{"o/r", "v1", "v2"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q must name %q", err, want)
+		}
+	}
+	if len(rec.got) != 0 {
+		t.Fatalf("mirror received files before rejection: %v", rec.got)
+	}
+	if _, statErr := os.Stat(out); statErr == nil {
+		t.Fatalf("manifest was written despite rejection")
+	}
+
+	// verify without mirrors still accepts and processes the multi-revision lockfile
+	v := &verify.Verifier{Source: src, WorkDir: t.TempDir()}
+	vm, err := v.Verify(ctx, lock, filepath.Join(t.TempDir(), "verify-manifest.json"))
+	if err != nil {
+		t.Fatalf("verify must still accept a multi-revision lockfile: %v", err)
+	}
+	if len(vm.Entries) != 2 {
+		t.Fatalf("verify entries = %d, want 2", len(vm.Entries))
+	}
+
+	// control: single revision with two weights over the same repo syncs
+	ctrlFiles := map[string]string{
+		"o/r/resolve/main/config.json": "C",
+		"o/r/resolve/main/model.bin":   "M",
+	}
+	ctrlSrc := fakeHF(t, ctrlFiles)
+	ctrlLock := &lockfile.WeightLock{Version: lockfile.Version, Weights: []lockfile.PinnedWeight{
+		{Repo: "o/r", Revision: "main", Files: []string{"config.json"}},
+		{Repo: "o/r", Revision: "main", Files: []string{"model.bin"}},
+	}}
+	ctrlRec := &recordingTarget{got: map[string][]byte{}}
+	ctrlWork := t.TempDir()
+	cm, err := (&Runner{Source: ctrlSrc, Targets: []mirror.Target{ctrlRec}, WorkDir: ctrlWork}).
+		Run(ctx, ctrlLock, filepath.Join(ctrlWork, "manifest.json"))
+	if err != nil {
+		t.Fatalf("single-revision control sync: %v", err)
+	}
+	if len(cm.Entries) != 2 {
+		t.Fatalf("control entries = %d, want 2", len(cm.Entries))
+	}
+	for _, e := range cm.Entries {
+		if len(e.Mirrors) != 1 || e.Mirrors[0] != "recording:o/r" {
+			t.Fatalf("control mirrors for %s = %v", e.File, e.Mirrors)
+		}
+	}
+	if string(ctrlRec.got["o/r/config.json"]) != "C" || string(ctrlRec.got["o/r/model.bin"]) != "M" {
+		t.Fatalf("control mirror bytes = %v", ctrlRec.got)
+	}
+}
+
+// mutableHFState is the upstream content of a mutable ref ("main") plus an
+// optional switch that interrupts the response mid-body.
+type mutableHFState struct {
+	mu          sync.Mutex
+	content     string
+	failPartial bool
+}
+
+func (s *mutableHFState) set(c string) {
+	s.mu.Lock()
+	s.content = c
+	s.mu.Unlock()
+}
+
+func (s *mutableHFState) setFailPartial(f bool) {
+	s.mu.Lock()
+	s.failPartial = f
+	s.mu.Unlock()
+}
+
+func (s *mutableHFState) snapshot() (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.content, s.failPartial
+}
+
+// newMutableHF serves o/r@main/model.bin from state and supports Range
+// requests, recording how many Range requests arrive.
+func newMutableHF(t *testing.T, state *mutableHFState, rangeRequests *atomic.Int64) *mirror.HFSource {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/resolve/main/model.bin") {
+			http.NotFound(w, r)
+			return
+		}
+		content, failPartial := state.snapshot()
+		if failPartial {
+			// Declare the full length and stop after half: the client sees an
+			// interrupted download and leaves a partial cache file behind.
+			w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte(content[:len(content)/2]))
+			return
+		}
+		if rng := r.Header.Get("Range"); rng != "" {
+			rangeRequests.Add(1)
+			start, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(rng, "bytes="), "-"))
+			if err != nil || start < 0 || start >= len(content) {
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, len(content)-1, len(content)))
+			w.WriteHeader(http.StatusPartialContent)
+			w.Write([]byte(content[start:]))
+			return
+		}
+		w.Write([]byte(content))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return &mirror.HFSource{Base: srv.URL, Client: srv.Client()}
+}
+
+func findCachedFile(t *testing.T, root, name string) string {
+	t.Helper()
+	var found string
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && d.Name() == name {
+			found = path
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", root, err)
+	}
+	if found == "" {
+		t.Fatalf("no cached file named %s under %s", name, root)
+	}
+	return found
+}
+
+// Regression test for the v0.4.0 stale/hybrid resume defect on the sync path:
+// with a persistent workdir and a Range-capable HF fixture pinning the mutable
+// ref "main", sync must never reuse cached bytes from another upstream
+// rendition — stale complete caches, stale partial prefixes and interrupted
+// partial downloads must all yield the current upstream bytes.
+func TestSyncResumeStaleMutableRef(t *testing.T) {
+	ctx := context.Background()
+	lock := &lockfile.WeightLock{Version: lockfile.Version, Weights: []lockfile.PinnedWeight{
+		{Repo: "o/r", Revision: "main", Files: []string{"model.bin"}},
+	}}
+	oldBody := "OLD-" + strings.Repeat("a", 20)
+	newBody := "NEW-" + strings.Repeat("b", 20) // same length as oldBody
+	newLong := "NEW-" + strings.Repeat("z", 29)
+
+	t.Run("stale complete cache", func(t *testing.T) {
+		state := &mutableHFState{content: oldBody}
+		var ranges atomic.Int64
+		src := newMutableHF(t, state, &ranges)
+		work := t.TempDir()
+		rec := &recordingTarget{got: map[string][]byte{}}
+		r := Runner{Source: src, Targets: []mirror.Target{rec}, WorkDir: work, Concurrency: 1}
+		if _, err := r.Run(ctx, lock, filepath.Join(work, "m1.json")); err != nil {
+			t.Fatalf("first sync: %v", err)
+		}
+
+		state.set(newBody)
+		rec.got = map[string][]byte{}
+		m, err := r.Run(ctx, lock, filepath.Join(work, "m2.json"))
+		if err != nil {
+			t.Fatalf("second sync: %v", err)
+		}
+		if len(m.Entries) != 1 || m.Entries[0].SHA256 != sha256Hex(newBody) || m.Entries[0].Size != int64(len(newBody)) {
+			t.Fatalf("manifest entry = %+v, want current upstream %s size %d", m.Entries, sha256Hex(newBody), len(newBody))
+		}
+		if got := string(rec.got["o/r/model.bin"]); got != newBody {
+			t.Fatalf("uploaded bytes = %q, want current upstream %q", got, newBody)
+		}
+		if n := ranges.Load(); n != 0 {
+			t.Fatalf("mutable ref sent %d Range request(s), want 0", n)
+		}
+	})
+
+	t.Run("stale partial prefix", func(t *testing.T) {
+		state := &mutableHFState{content: oldBody}
+		var ranges atomic.Int64
+		src := newMutableHF(t, state, &ranges)
+		work := t.TempDir()
+		rec := &recordingTarget{got: map[string][]byte{}}
+		r := Runner{Source: src, Targets: []mirror.Target{rec}, WorkDir: work, Concurrency: 1}
+		if _, err := r.Run(ctx, lock, filepath.Join(work, "m1.json")); err != nil {
+			t.Fatalf("first sync: %v", err)
+		}
+		cached := findCachedFile(t, work, "model.bin")
+		if err := os.WriteFile(cached, []byte(oldBody[:len(oldBody)/2]), 0o644); err != nil {
+			t.Fatalf("truncate cache: %v", err)
+		}
+
+		state.set(newLong)
+		rec.got = map[string][]byte{}
+		m, err := r.Run(ctx, lock, filepath.Join(work, "m2.json"))
+		if err != nil {
+			t.Fatalf("second sync: %v", err)
+		}
+		if len(m.Entries) != 1 || m.Entries[0].SHA256 != sha256Hex(newLong) || m.Entries[0].Size != int64(len(newLong)) {
+			t.Fatalf("manifest entry = %+v, want current upstream %s size %d", m.Entries, sha256Hex(newLong), len(newLong))
+		}
+		if got := string(rec.got["o/r/model.bin"]); got != newLong {
+			t.Fatalf("uploaded bytes = %q, want current upstream %q", got, newLong)
+		}
+		if n := ranges.Load(); n != 0 {
+			t.Fatalf("mutable ref sent %d Range request(s), want 0", n)
+		}
+	})
+
+	t.Run("interrupted partial download then upstream change", func(t *testing.T) {
+		state := &mutableHFState{content: oldBody, failPartial: true}
+		var ranges atomic.Int64
+		src := newMutableHF(t, state, &ranges)
+		work := t.TempDir()
+		rec := &recordingTarget{got: map[string][]byte{}}
+		r := Runner{Source: src, Targets: []mirror.Target{rec}, WorkDir: work, Concurrency: 1}
+		if _, err := r.Run(ctx, lock, filepath.Join(work, "m1.json")); err == nil {
+			t.Fatalf("interrupted download must fail the sync")
+		}
+		cached := findCachedFile(t, work, "model.bin")
+		if info, err := os.Stat(cached); err != nil || info.Size() >= int64(len(oldBody)) {
+			t.Fatalf("expected a partial cache file, size=%v err=%v", info, err)
+		}
+
+		state.setFailPartial(false)
+		state.set(newLong)
+		rec.got = map[string][]byte{}
+		m, err := r.Run(ctx, lock, filepath.Join(work, "m2.json"))
+		if err != nil {
+			t.Fatalf("second sync: %v", err)
+		}
+		if len(m.Entries) != 1 || m.Entries[0].SHA256 != sha256Hex(newLong) || m.Entries[0].Size != int64(len(newLong)) {
+			t.Fatalf("manifest entry = %+v, want current upstream %s size %d", m.Entries, sha256Hex(newLong), len(newLong))
+		}
+		if got := string(rec.got["o/r/model.bin"]); got != newLong {
+			t.Fatalf("uploaded bytes = %q, want current upstream %q", got, newLong)
+		}
+		if n := ranges.Load(); n != 0 {
+			t.Fatalf("mutable ref sent %d Range request(s), want 0", n)
+		}
+	})
+}
+
+// Regression test for the v0.4.0 cache-path traversal defect on the sync path:
+// a pinned file path containing ".." atoms used to escape the workdir or alias
+// a sibling pin; sync must fail before uploading, record no mirror claim and
+// leave files outside WorkDir untouched.
+func TestSyncDotDotRejected(t *testing.T) {
+	ctx := context.Background()
+	files := map[string]string{
+		"o/r/resolve/main/model.bin":     "MODEL",
+		"o/r/resolve/main/sub/model.bin": "SUBMODEL",
+		"o/r/resolve/main/victim.txt":    "VICTIM",
+	}
+	src := fakeHF(t, files)
+	root := t.TempDir()
+	work := filepath.Join(root, "work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(root, "victim.txt")
+	const orig = "DO NOT TOUCH"
+	if err := os.WriteFile(victim, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name  string
+		files []string
+	}{
+		{"parent traversal", []string{"../../../../victim.txt"}},
+		{"dotdot alias", []string{"sub/../model.bin", "model.bin"}},
+	}
+	for i, c := range cases {
+		lock := &lockfile.WeightLock{Version: lockfile.Version, Weights: []lockfile.PinnedWeight{
+			{Repo: "o/r", Revision: "main", Files: c.files},
+		}}
+		rec := &recordingTarget{got: map[string][]byte{}}
+		out := filepath.Join(work, fmt.Sprintf("reject-%d.json", i))
+		_, err := (&Runner{Source: src, Targets: []mirror.Target{rec}, WorkDir: work}).
+			Run(ctx, lock, out)
+		if err == nil {
+			t.Fatalf("%s: sync must reject the lockfile", c.name)
+		}
+		if len(rec.got) != 0 {
+			t.Fatalf("%s: mirror received files before rejection: %v", c.name, rec.got)
+		}
+		if _, statErr := os.Stat(out); statErr == nil {
+			t.Fatalf("%s: manifest written despite rejection", c.name)
+		}
+		got, readErr := os.ReadFile(victim)
+		if readErr != nil || string(got) != orig {
+			t.Fatalf("%s: victim.txt changed: %q err %v", c.name, got, readErr)
+		}
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("unexpected entries beside work/ and victim.txt: %v", entries)
+	}
+
+	// control: plain and nested pins still cache under WorkDir with correct hashes
+	controlWork := t.TempDir()
+	controlLock := &lockfile.WeightLock{Version: lockfile.Version, Weights: []lockfile.PinnedWeight{
+		{Repo: "o/r", Revision: "main", Files: []string{"victim.txt", "sub/model.bin"}},
+	}}
+	m, err := (&Runner{Source: src, WorkDir: controlWork}).
+		Run(ctx, controlLock, filepath.Join(controlWork, "manifest.json"))
+	if err != nil {
+		t.Fatalf("control sync: %v", err)
+	}
+	if len(m.Entries) != 2 {
+		t.Fatalf("control entries = %d, want 2", len(m.Entries))
+	}
+	want := map[string]string{"victim.txt": "VICTIM", "sub/model.bin": "SUBMODEL"}
+	for _, e := range m.Entries {
+		if e.SHA256 != sha256Hex(want[e.File]) || e.Size != int64(len(want[e.File])) {
+			t.Fatalf("control entry %s = %+v", e.File, e)
+		}
+	}
+	_ = findCachedFile(t, controlWork, "victim.txt")
+	_ = findCachedFile(t, controlWork, "model.bin")
 }

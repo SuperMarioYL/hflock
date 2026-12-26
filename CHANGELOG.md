@@ -6,6 +6,40 @@ All notable changes to hflock are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
+### Fixed
+
+- Cross-run resume now applies only to immutable full commit-sha pins (40-hex
+  git SHA-1 or 64-hex SHA-256). Mutable refs such as `main` or tags are fetched
+  fresh each run with no Range request, so a persistent workdir can no longer
+  reuse a stale complete cache or append new downloaded bytes to an old partial
+  prefix — bytes a mirror would otherwise upload and the manifest record as
+  verified. `verify` keeps its always-fresh behavior.
+- `cachePath` rejects `.`, `..` and empty path atoms and verifies the result
+  stays under the cache root, and separates repo/revision/file groups with a
+  reserved marker, so a pinned file path can no longer escape the workdir,
+  overwrite arbitrary files, or alias another pin (`sub/../model.bin` vs
+  `model.bin`, or a group-boundary collision).
+- Gitee AI sync confirms the remote received the commit before returning success.
+  After a failed push (network, auth, rejecting pre-receive hook, remote
+  divergence) the next identical upload saw a clean worktree and returned nil
+  without pushing, so sync recorded a mirror for bytes the remote never had.
+- `hflock sync` rejects a lockfile that pins one repo at more than one revision
+  before downloading or uploading anything. Both mirror targets store one
+  revision per repo, so the second upload used to overwrite the first at mirror
+  HEAD while the manifest claimed both as mirrored. `verify` still processes
+  multi-revision lockfiles.
+- `hflock verify` downloads and records a shared file once per physical
+  (repo, revision, file) identity, matching `sync` and the README contract;
+  overlapping pins no longer produce duplicate manifest rows.
+
+### Changed
+
+- README.md and README.en.md state the immutable-commit resume rule and the
+  single-revision-per-repo mirror rule; the website metadata is refreshed for
+  v0.5.0.
+
 ## [0.4.0] - 2026-11-23
 
 ### Fixed
@@ -97,7 +131,8 @@ All notable changes to hflock are documented here. The format follows
   verifier: `hflock verify` downloads pinned weights from Hugging Face and
   emits `weights.lock.manifest.json`.
 
-[Unreleased]: https://github.com/SuperMarioYL/hflock/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/SuperMarioYL/hflock/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/SuperMarioYL/hflock/releases/tag/v0.5.0
 [0.4.0]: https://github.com/SuperMarioYL/hflock/releases/tag/v0.4.0
 [0.3.0]: https://github.com/SuperMarioYL/hflock/releases/tag/v0.3.0
 [0.2.0]: https://github.com/SuperMarioYL/hflock/releases/tag/v0.2.0

@@ -91,18 +91,23 @@ func (g *GiteeTarget) UploadRepo(ctx context.Context, repo, revision string, fil
 	if err != nil {
 		return fmt.Errorf("gitee-ai: status %s: %w: %s", repo, err, g.redact(string(out)))
 	}
-	if strings.TrimSpace(string(out)) == "" {
-		return nil // nothing changed — mirror already holds these bytes
+	if strings.TrimSpace(string(out)) != "" {
+		msg := "hflock: mirror " + repo
+		if revision != "" {
+			msg += "@" + revision
+		}
+		if out, err := g.git(ctx, cloneDir,
+			"-c", "user.name=hflock", "-c", "user.email=hflock@users.noreply.github.com",
+			"commit", "-m", msg); err != nil {
+			return fmt.Errorf("gitee-ai: commit %s: %w: %s", repo, err, g.redact(string(out)))
+		}
 	}
-	msg := "hflock: mirror " + repo
-	if revision != "" {
-		msg += "@" + revision
-	}
-	if out, err := g.git(ctx, cloneDir,
-		"-c", "user.name=hflock", "-c", "user.email=hflock@users.noreply.github.com",
-		"commit", "-m", msg); err != nil {
-		return fmt.Errorf("gitee-ai: commit %s: %w: %s", repo, err, g.redact(string(out)))
-	}
+	// A clean worktree is not proof the mirror received the commit: a
+	// previous push may have failed (network, auth, pre-receive hook, remote
+	// divergence), leaving local HEAD ahead of origin. Push on the clean path
+	// too — git push is a no-op when the remote already has the commit, and
+	// returns the push error otherwise, so sync never records a mirror for
+	// bytes the remote never received.
 	if out, err := g.git(ctx, cloneDir, "push", "origin", "HEAD"); err != nil {
 		return fmt.Errorf("gitee-ai: push %s: %w: %s", repo, err, g.redact(string(out)))
 	}

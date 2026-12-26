@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,8 +12,8 @@ import (
 
 // TestVersionLockstep pins the single-source-of-truth rule for the hflock
 // tool version: the cli const, the VERSION file, the CHANGELOG's latest
-// section, and the --version output must all agree. A bump that touches only
-// one surface re-fails this test.
+// section, the website content_version and the --version output must all
+// agree. A bump that touches only one surface re-fails this test.
 func TestVersionLockstep(t *testing.T) {
 	// the VERSION file at the repo root
 	b, err := os.ReadFile(filepath.Join("..", "..", "VERSION"))
@@ -36,6 +37,23 @@ func TestVersionLockstep(t *testing.T) {
 	linkRef := "[" + Version + "]: https://github.com/SuperMarioYL/hflock/releases/tag/v" + Version
 	if !strings.Contains(string(changelog), linkRef) {
 		t.Fatalf("CHANGELOG.md missing the %s link reference", Version)
+	}
+
+	// the website metadata names the same content version
+	siteBytes, err := os.ReadFile(filepath.Join("..", "..", "web", "site.json"))
+	if err != nil {
+		t.Fatalf("read web/site.json: %v", err)
+	}
+	var site struct {
+		Meta struct {
+			ContentVersion string `json:"content_version"`
+		} `json:"meta"`
+	}
+	if err := json.Unmarshal(siteBytes, &site); err != nil {
+		t.Fatalf("parse web/site.json: %v", err)
+	}
+	if site.Meta.ContentVersion != "v"+Version {
+		t.Fatalf("web/site.json meta.content_version = %q, want %q", site.Meta.ContentVersion, "v"+Version)
 	}
 
 	// --version prints the same version

@@ -558,3 +558,25 @@ func TestInitCmd_RejectsUnmatchedPins(t *testing.T) {
 		t.Fatalf("init wrote a lockfile pinning nothing")
 	}
 }
+
+// Guard for the v0.5.0 resume contract in the CLI help: sync resumes cached
+// bytes with a Range request only for immutable full commit-sha pins and
+// fetches mutable refs fresh, so the help must state that rule instead of
+// claiming unconditional resume.
+func TestSyncCmd_HelpStatesResumeRule(t *testing.T) {
+	cmd := NewRootCmd()
+	cmd.SetArgs([]string{"sync", "--help"})
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("sync --help: %v", err)
+	}
+	help := out.String()
+	if strings.Contains(help, "resuming") {
+		t.Fatalf("sync help still claims unconditional resume:\n%s", help)
+	}
+	if !strings.Contains(help, "immutable") || !strings.Contains(help, "commit-sha") {
+		t.Fatalf("sync help does not state the immutable-commit resume rule:\n%s", help)
+	}
+}

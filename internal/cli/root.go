@@ -269,9 +269,11 @@ func newSyncCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "sync [lockfile]",
 		Short: "Mirror pinned weights to Gitee AI + ModelScope, then emit the hash manifest",
-		Long: `Downloads every pinned weight from Hugging Face (concurrently, resuming
-partial downloads), uploads each weight's files to the configured CN mirrors,
-and writes weights.lock.manifest.json with each entry's mirrors recorded.
+		Long: `Downloads every pinned weight from Hugging Face (concurrently; a partial
+cache file is resumed with a Range request only for an immutable full commit-sha
+revision, while mutable refs such as branches and tags are fetched fresh each
+run), uploads each weight's files to the configured CN mirrors, and writes
+weights.lock.manifest.json with each entry's mirrors recorded.
 
 ModelScope uploads use the platform's REST API (token via
 HFLOCK_MODELSCOPE_TOKEN or --modelscope-token). Gitee AI has no REST upload

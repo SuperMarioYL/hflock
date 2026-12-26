@@ -233,7 +233,7 @@ globs, --all pins every file in the repo.`,
 					}
 				}
 				if len(files) == 0 {
-					return fmt.Errorf("no default metadata files in %s@%s; pass --files or --all", repo, revision)
+					return fmt.Errorf("no default metadata files in %s@%s; pass --files or --all", repo, rev)
 				}
 			}
 

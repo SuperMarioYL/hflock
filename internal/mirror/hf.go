@@ -1,7 +1,6 @@
 // Package mirror resolves and downloads pinned weight files from a source
-// (Hugging Face in v0.1) and defines the upload-target contract used by the m2
-// mirror-sync flow (Gitee AI + ModelScope). m1 implements only the source half
-// (download + hash input); Target.Upload is wired in m2.
+// (Hugging Face) and defines the upload-target contract used by the mirror-sync
+// flow (Gitee AI + ModelScope).
 package mirror
 
 import (

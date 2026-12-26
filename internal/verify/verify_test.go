@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -177,7 +178,9 @@ func rangeHF(t *testing.T, files map[string]string, sawRange *[]string) *mirror.
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if sawRange != nil {
-			*sawRange = append(*sawRange, r.Header.Get("Range"))
+			if rg := r.Header.Get("Range"); rg != "" {
+				*sawRange = append(*sawRange, rg)
+			}
 		}
 		content, ok := files[strings.TrimPrefix(r.URL.Path, "/")]
 		if !ok {
@@ -191,7 +194,12 @@ func rangeHF(t *testing.T, files map[string]string, sawRange *[]string) *mirror.
 	return &mirror.HFSource{Base: srv.URL, Client: srv.Client()}
 }
 
-const resumeBody = "0123456789"
+const (
+	resumeBody = "0123456789"
+	// testCommit is a full 40-hex git commit id — an immutable revision, the
+	// only kind of pin that may resume cached bytes across runs.
+	testCommit = "0123456789abcdef0123456789abcdef01234567"
+)
 
 // prewrite places a partial (or complete) file at the exact cache path Fetch
 // uses, simulating a previous interrupted download.
@@ -209,13 +217,13 @@ func prewrite(t *testing.T, workDir, repo, revision, file, content string) {
 	}
 }
 
-func TestFetch_ResumeAppendsRemainder(t *testing.T) {
+func TestFetchResume_CommitSHAAppendsRemainder(t *testing.T) {
 	var saw []string
-	src := rangeHF(t, map[string]string{"o/r/resolve/main/weights.bin": resumeBody}, &saw)
+	src := rangeHF(t, map[string]string{"o/r/resolve/" + testCommit + "/weights.bin": resumeBody}, &saw)
 	work := t.TempDir()
-	prewrite(t, work, "o/r", "main", "weights.bin", resumeBody[:5]) // interrupted at byte 5
+	prewrite(t, work, "o/r", testCommit, "weights.bin", resumeBody[:5]) // interrupted at byte 5
 
-	res, err := Fetch(context.Background(), src, work, "o/r", "main", "weights.bin", true)
+	res, err := Fetch(context.Background(), src, work, "o/r", testCommit, "weights.bin", true)
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
@@ -227,7 +235,7 @@ func TestFetch_ResumeAppendsRemainder(t *testing.T) {
 	}
 }
 
-func TestFetch_ResumeServerIgnoresRange(t *testing.T) {
+func TestFetchResume_CommitSHAServerIgnoresRange(t *testing.T) {
 	// a server that answers Range requests with the whole 200 body
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -238,9 +246,9 @@ func TestFetch_ResumeServerIgnoresRange(t *testing.T) {
 	src := &mirror.HFSource{Base: srv.URL, Client: srv.Client()}
 
 	work := t.TempDir()
-	prewrite(t, work, "o/r", "main", "weights.bin", resumeBody[:5])
+	prewrite(t, work, "o/r", testCommit, "weights.bin", resumeBody[:5])
 
-	res, err := Fetch(context.Background(), src, work, "o/r", "main", "weights.bin", true)
+	res, err := Fetch(context.Background(), src, work, "o/r", testCommit, "weights.bin", true)
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
@@ -249,13 +257,13 @@ func TestFetch_ResumeServerIgnoresRange(t *testing.T) {
 	}
 }
 
-func TestFetch_ResumeAlreadyComplete(t *testing.T) {
+func TestFetchResume_CommitSHAAlreadyComplete(t *testing.T) {
 	var saw []string
-	src := rangeHF(t, map[string]string{"o/r/resolve/main/weights.bin": resumeBody}, &saw)
+	src := rangeHF(t, map[string]string{"o/r/resolve/" + testCommit + "/weights.bin": resumeBody}, &saw)
 	work := t.TempDir()
-	prewrite(t, work, "o/r", "main", "weights.bin", resumeBody) // complete cache
+	prewrite(t, work, "o/r", testCommit, "weights.bin", resumeBody) // complete cache
 
-	res, err := Fetch(context.Background(), src, work, "o/r", "main", "weights.bin", true)
+	res, err := Fetch(context.Background(), src, work, "o/r", testCommit, "weights.bin", true)
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
@@ -266,6 +274,84 @@ func TestFetch_ResumeAlreadyComplete(t *testing.T) {
 	// unsatisfiable for a 10-byte file) — no body bytes were re-downloaded
 	if len(saw) != 1 || saw[0] != "bytes=10-" {
 		t.Fatalf("range requests = %v, want a single bytes=10-", saw)
+	}
+}
+
+// A 64-hex SHA-256 commit id and an uppercase SHA-1 commit id are both
+// immutable pins and keep the Range-resume path.
+func TestFetchResume_SHA256AndUppercaseCommitIDs(t *testing.T) {
+	sha256Rev := strings.Repeat("abcdef0123456789", 4) // 64 hex characters
+	for _, rev := range []string{sha256Rev, strings.ToUpper(testCommit)} {
+		var saw []string
+		src := rangeHF(t, map[string]string{"o/r/resolve/" + rev + "/weights.bin": resumeBody}, &saw)
+		work := t.TempDir()
+		prewrite(t, work, "o/r", rev, "weights.bin", resumeBody[:5])
+
+		res, err := Fetch(context.Background(), src, work, "o/r", rev, "weights.bin", true)
+		if err != nil {
+			t.Fatalf("Fetch(%s): %v", rev, err)
+		}
+		if res.SHA256 != sha256Hex(t, resumeBody) || res.Size != int64(len(resumeBody)) {
+			t.Fatalf("rev %s: res = %+v", rev, res)
+		}
+		if len(saw) != 1 || saw[0] != "bytes=5-" {
+			t.Fatalf("rev %s: range requests = %v, want bytes=5-", rev, saw)
+		}
+	}
+}
+
+// A mutable revision (branch or tag) must never reuse cached bytes: an
+// upstream change can make the cached file stale or turn a partial prefix into
+// a hybrid. Fetch ignores/truncates the cache and issues no Range request, so
+// the recorded hash always reflects the current upstream rendition.
+func TestFetchResume_MutableRevisionFetchesFresh(t *testing.T) {
+	stale := "oldbytes-0123456789"
+	current := "newbytes-9876543210"
+	if len(stale) != len(current) {
+		t.Fatalf("test setup: stale and current must have equal length")
+	}
+	for _, rev := range []string{"main", "v3.0"} {
+		for _, cached := range []string{stale, stale[:7]} {
+			var saw []string
+			src := rangeHF(t, map[string]string{"o/r/resolve/" + rev + "/weights.bin": current}, &saw)
+			work := t.TempDir()
+			prewrite(t, work, "o/r", rev, "weights.bin", cached)
+
+			res, err := Fetch(context.Background(), src, work, "o/r", rev, "weights.bin", true)
+			if err != nil {
+				t.Fatalf("Fetch(%s, cached %q): %v", rev, cached, err)
+			}
+			if res.SHA256 != sha256Hex(t, current) || res.Size != int64(len(current)) {
+				t.Fatalf("rev %s cached %q: res = %+v, want current upstream bytes", rev, cached, res)
+			}
+			if len(saw) != 0 {
+				t.Fatalf("rev %s cached %q: mutable revision sent Range request(s) %v", rev, cached, saw)
+			}
+		}
+	}
+}
+
+func TestIsImmutableCommitID(t *testing.T) {
+	cases := []struct {
+		rev  string
+		want bool
+	}{
+		{testCommit, true},
+		{strings.ToUpper(testCommit), true},
+		{strings.Repeat("a", 64), true},
+		{"", false},
+		{"main", false},
+		{"v3.0", false},
+		{testCommit[:39], false},
+		{testCommit + "0", false},
+		{testCommit[:39] + "g", false},
+		{strings.Repeat("a", 63), false},
+		{strings.Repeat("a", 64) + " ", false},
+	}
+	for _, c := range cases {
+		if got := isImmutableCommitID(c.rev); got != c.want {
+			t.Errorf("isImmutableCommitID(%q) = %v, want %v", c.rev, got, c.want)
+		}
 	}
 }
 
@@ -297,13 +383,13 @@ func TestCachePath_DistinctFilesDistinctPaths(t *testing.T) {
 		{"o/r", "dev/foo", "model.bin"},
 		{"o/r", "dev_foo", "model.bin"}, // a branch id that flattens identically
 	}
+	work := t.TempDir()
 	seen := map[string][3]string{}
 	for _, c := range cases {
-		p, err := cachePath(t.TempDir(), c[0], c[1], c[2])
+		p, err := cachePath(work, c[0], c[1], c[2])
 		if err != nil {
 			t.Fatalf("cachePath(%v): %v", c, err)
 		}
-		p = filepath.Base(p) + "|" + filepath.Base(filepath.Dir(p)) + "|" + filepath.Base(filepath.Dir(filepath.Dir(p)))
 		if prev, dup := seen[p]; dup {
 			t.Fatalf("cache collision: %v and %v both map to %q", prev, c, p)
 		}
@@ -314,8 +400,163 @@ func TestCachePath_DistinctFilesDistinctPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasSuffix(filepath.ToSlash(p), "w/o/r/main/sub/model.bin") {
+	if !strings.HasSuffix(filepath.ToSlash(p), "w/o/r/~field~/main/~field~/sub/model.bin") {
 		t.Fatalf("cachePath(sub/model.bin) = %q, want a nested sub/ directory", p)
+	}
+}
+
+func TestCachePathRejectsDotDot(t *testing.T) {
+	work := t.TempDir()
+	cases := [][3]string{
+		{"o/r", "main", "../../../../victim.txt"},
+		{"o/r", "main", "sub/../model.bin"},
+		{"o/r", "main", "./model.bin"},
+		{"o/r", "main", "."},
+		{"o/r", "main", ".."},
+		{"o/r", "main", ""},
+		{"o/r", "main", "sub//model.bin"},
+		{"o/r", "main", "sub/"},
+		{"o/r", "..", "model.bin"},
+		{"o/r", "", "model.bin"},
+		{"o/../r", "main", "model.bin"},
+		{"", "main", "model.bin"},
+	}
+	for _, c := range cases {
+		p, err := cachePath(work, c[0], c[1], c[2])
+		if err == nil {
+			t.Fatalf("cachePath(%q, %q, %q) = %q, want rejection", c[0], c[1], c[2], p)
+		}
+	}
+}
+
+func TestCachePathDistinctTriples(t *testing.T) {
+	work := t.TempDir()
+	triples := [][3]string{
+		{"o/r", "main", "sub/model.bin"},
+		{"o/r", "main", "sub_model.bin"},
+		{"o/r", "main", "x"},
+		{"o", "r", "main/x"},
+		{"o/r", "feature/x", "y"},
+		{"o/r", "feature", "x/y"},
+		{"o/r", "main", "~field~/x"},
+	}
+	seen := make(map[string][3]string, len(triples))
+	for _, c := range triples {
+		p, err := cachePath(work, c[0], c[1], c[2])
+		if err != nil {
+			t.Fatalf("cachePath(%v): %v", c, err)
+		}
+		rel, err := filepath.Rel(work, p)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			t.Fatalf("cachePath(%v) = %q escapes workdir %q (rel %q, err %v)", c, p, work, rel, err)
+		}
+		if prev, dup := seen[p]; dup {
+			t.Fatalf("cache collision: %v and %v both map to %q", prev, c, p)
+		}
+		seen[p] = c
+	}
+}
+
+// A traversal pin must be rejected before any file is created or truncated,
+// leaving files outside the cache root untouched. Ordinary and nested pins
+// still cache under the workdir with correct hashes and sizes.
+func TestFetchDotDotEscapeRejected(t *testing.T) {
+	parent := t.TempDir()
+	victim := filepath.Join(parent, "victim.txt")
+	const original = "do not touch"
+	if err := os.WriteFile(victim, []byte(original), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	work := filepath.Join(parent, "cache")
+	src := fakeHF(t, map[string]string{
+		"o/r/resolve/main/victim.txt":    "plain",
+		"o/r/resolve/main/sub/model.bin": "nested",
+	})
+	for _, resume := range []bool{false, true} {
+		if _, err := Fetch(context.Background(), src, work, "o/r", "main", "../../../../victim.txt", resume); err == nil {
+			t.Fatalf("resume=%v: Fetch accepted a traversal path", resume)
+		}
+	}
+	got, err := os.ReadFile(victim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != original {
+		t.Fatalf("victim.txt = %q, want untouched %q", got, original)
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "victim.txt" {
+		t.Fatalf("traversal pin created entries outside workdir: %v", entries)
+	}
+
+	for _, c := range []struct {
+		file string
+		want string
+	}{{"victim.txt", "plain"}, {"sub/model.bin", "nested"}} {
+		res, err := Fetch(context.Background(), src, work, "o/r", "main", c.file, false)
+		if err != nil {
+			t.Fatalf("Fetch(%s): %v", c.file, err)
+		}
+		if res.SHA256 != sha256Hex(t, c.want) || res.Size != int64(len(c.want)) {
+			t.Fatalf("Fetch(%s) = %+v", c.file, res)
+		}
+		rel, err := filepath.Rel(work, res.Path)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			t.Fatalf("Fetch(%s) cached outside workdir: %q (rel %q, err %v)", c.file, res.Path, rel, err)
+		}
+	}
+}
+
+// Two pins over the same physical (repo, revision, file) must share one
+// download and one manifest row; the previous code fetched and recorded the
+// file once per pin.
+func TestVerifyDedupesSharedFileIdentity(t *testing.T) {
+	const cfg = `{"model_type":"dedupe"}`
+	var mu sync.Mutex
+	resolveGets := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/models/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`[{"type":"file","path":"config.json","size":` + itoa(len(cfg)) + `}]`))
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/o/r/resolve/main/config.json" {
+			mu.Lock()
+			resolveGets++
+			mu.Unlock()
+			io.WriteString(w, cfg)
+			return
+		}
+		http.NotFound(w, r)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	src := &mirror.HFSource{Base: srv.URL, Client: srv.Client()}
+
+	lock := &lockfile.WeightLock{Version: lockfile.Version, Weights: []lockfile.PinnedWeight{
+		{Repo: "o/r", Revision: "main", Files: []string{"*.json"}},
+		{Repo: "o/r", Revision: "main", Files: []string{"config.json"}},
+	}}
+	out := filepath.Join(t.TempDir(), "manifest.json")
+	v := New(src)
+	v.WorkDir = t.TempDir()
+	m, err := v.Verify(context.Background(), lock, out)
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if resolveGets != 1 {
+		t.Fatalf("resolve GETs = %d, want 1 (shared file downloaded once)", resolveGets)
+	}
+	if len(m.Entries) != 1 {
+		t.Fatalf("entries = %d, want 1: %+v", len(m.Entries), m.Entries)
+	}
+	e := m.Entries[0]
+	if e.Repo != "o/r" || e.Revision != "main" || e.File != "config.json" ||
+		e.SHA256 != sha256Hex(t, cfg) || e.Size != int64(len(cfg)) {
+		t.Fatalf("entry = %+v", e)
 	}
 }
 

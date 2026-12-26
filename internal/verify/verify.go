@@ -46,6 +46,11 @@ type Result struct {
 // outPath. It returns the populated manifest on success. Every file is
 // downloaded fresh (no resume) — the verify trust model is re-download and
 // re-hash on every run.
+//
+// Files covered by more than one pin are fetched and recorded once, keyed by
+// the physical (repo, revision, file) identity — the same identity sync.Run
+// dedupes and CheckManifest diffs on — so overlapping pins cannot duplicate
+// manifest rows or downloads.
 func (v *Verifier) Verify(ctx context.Context, lock *lockfile.WeightLock, outPath string) (*lockfile.HashManifest, error) {
 	if lock == nil {
 		return nil, fmt.Errorf("verify: nil lockfile")
@@ -57,12 +62,18 @@ func (v *Verifier) Verify(ctx context.Context, lock *lockfile.WeightLock, outPat
 		LockVersion: lock.Version,
 		GeneratedAt: time.Now().UTC(),
 	}
+	seen := make(map[fileKey]bool)
 	for _, w := range lock.Weights {
 		files, err := v.Source.ListFiles(ctx, w.Repo, w.Revision, w.Files)
 		if err != nil {
 			return nil, fmt.Errorf("list %s@%s: %w", w.Repo, w.Revision, err)
 		}
 		for _, f := range files {
+			k := fileKey{repo: w.Repo, revision: w.Revision, file: f}
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
 			res, err := Fetch(ctx, v.Source, v.WorkDir, w.Repo, w.Revision, f, false)
 			if err != nil {
 				return nil, fmt.Errorf("verify %s@%s/%s: %w", w.Repo, w.Revision, f, err)
@@ -84,15 +95,29 @@ func (v *Verifier) Verify(ctx context.Context, lock *lockfile.WeightLock, outPat
 	return m, nil
 }
 
+// fileKey is the physical identity of one pinned file: the same (repo,
+// revision, file) triple the cache path keys on, sync.Run dedupes on, and
+// CheckManifest diffs on.
+type fileKey struct {
+	repo     string
+	revision string
+	file     string
+}
+
 // Fetch downloads one file into the workdir cache while hashing the stream,
 // so the recorded hash always reflects the bytes actually written to disk.
 //
 // With resume == false the cache file is truncated and the file downloaded
-// whole. With resume == true a partial cache file is completed with a Range
-// request: 206 appends the remainder, a 200 (server ignored the range)
-// restarts from zero, and a 416 whose advertised total equals the cached
-// size means the file is already complete on disk and is hashed locally
-// without downloading anything.
+// whole. With resume == true and an immutable full commit-sha revision, a
+// partial cache file is completed with a Range request: 206 appends the
+// remainder, a 200 (server ignored the range) restarts from zero, and a 416
+// whose advertised total equals the cached size means the file is already
+// complete on disk and is hashed locally without downloading anything.
+//
+// A mutable revision (branch, tag, unresolved ref) is never resumed: the same
+// URL can serve different bytes after an upstream change, so cached bytes may
+// be stale or a hybrid of two renditions. Any existing cache file is
+// truncated and the file is fetched fresh with no Range request.
 func Fetch(ctx context.Context, src mirror.Source, workDir, repo, revision, file string, resume bool) (Result, error) {
 	if src == nil {
 		return Result{}, fmt.Errorf("fetch: no source configured")
@@ -105,7 +130,7 @@ func Fetch(ctx context.Context, src mirror.Source, workDir, repo, revision, file
 		return Result{}, fmt.Errorf("create cache dir: %w", err)
 	}
 
-	if resume {
+	if resume && isImmutableCommitID(revision) {
 		if info, statErr := os.Stat(cachePath); statErr == nil && info.Size() > 0 {
 			res, done, err := resumeFrom(ctx, src, cachePath, info.Size(), repo, revision, file)
 			if err != nil {
@@ -218,33 +243,92 @@ func CheckManifest(baseline, fresh *lockfile.HashManifest) []string {
 	return diffs
 }
 
-// cachePath places each file under workdir/{repo}/{revision}/{file}. Each of
-// the three fields is split on "/" into path atoms, and every atom is
-// sanitized separately: subdirectories stay real subdirectories, and a flat
-// name like "a_b" can never collide with the nested layout of "a/b". The
-// previous whole-field flatten mapped sanitize("a/b") and sanitize("a_b") to
-// the same cache file, so the mirror received one pinned file's bytes under
-// the other's name while the manifest recorded both as verified. A sanitized
-// atom can never contain a separator, so a pinned path can never escape the
-// cache root.
-func cachePath(workDir, repo, revision, file string) (string, error) {
-	dir := workDir
-	if dir == "" {
-		dir = os.TempDir()
+// isImmutableCommitID reports whether rev is a full immutable commit id: a
+// 40-character git SHA-1 or 64-character SHA-256 hex string, case-insensitive.
+// Only such revisions are safe to resume across runs; a mutable ref like
+// "main" or a tag can point at different bytes after an upstream change.
+func isImmutableCommitID(rev string) bool {
+	if len(rev) != 40 && len(rev) != 64 {
+		return false
 	}
-	atoms := []string{dir}
-	for _, field := range []string{repo, revision, file} {
-		for _, part := range strings.Split(field, "/") {
-			if part = sanitize(part); part != "" {
-				atoms = append(atoms, part)
-			}
+	for i := 0; i < len(rev); i++ {
+		c := rev[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
 		}
 	}
-	return filepath.Join(atoms...), nil
+	return true
+}
+
+// fieldMarker separates the repo, revision and file path groups in the cache
+// layout. sanitize escapes "~" into an even-length run, so no sanitized atom
+// can ever equal fieldMarker; distinct (repo, revision, file) triples cannot
+// alias by shifting an atom across a field boundary, and a sanitized atom can
+// never contain a separator.
+const fieldMarker = "~field~"
+
+// cachePath places each file under
+// workdir/{repo}/~field~/{revision}/~field~/{file}. Each of the three fields
+// is split on "/" into path atoms and every atom is sanitized separately:
+// subdirectories stay real subdirectories, and a flat name like "a_b" can
+// never collide with the nested layout of "a/b". The previous whole-field
+// flatten mapped sanitize("a/b") and sanitize("a_b") to the same cache file,
+// so the mirror received one pinned file's bytes under the other's name while
+// the manifest recorded both as verified.
+//
+// Traversal atoms (".", "..", or empty after sanitize) are rejected with an
+// error, and the cleaned result is checked to stay under the cache root. Fetch
+// calls cachePath before creating any directory or truncating any file, so a
+// rejected pin writes nothing outside the workdir.
+func cachePath(workDir, repo, revision, file string) (string, error) {
+	root := workDir
+	if root == "" {
+		root = os.TempDir()
+	}
+	root = filepath.Clean(root)
+
+	fields := []struct{ name, value string }{
+		{"repo", repo},
+		{"revision", revision},
+		{"file", file},
+	}
+	atoms := make([]string, 0, len(fields))
+	for i, f := range fields {
+		parts, err := fieldAtoms(f.name, f.value, repo, revision, file)
+		if err != nil {
+			return "", err
+		}
+		if i > 0 {
+			atoms = append(atoms, fieldMarker)
+		}
+		atoms = append(atoms, parts...)
+	}
+	p := filepath.Join(append([]string{root}, atoms...)...)
+	rel, err := filepath.Rel(root, p)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("cache path for %s@%s/%s escapes cache root %s", repo, revision, file, root)
+	}
+	return p, nil
+}
+
+// fieldAtoms splits one field on "/" and validates every atom after sanitize.
+func fieldAtoms(field, value, repo, revision, file string) ([]string, error) {
+	parts := strings.Split(value, "/")
+	atoms := make([]string, 0, len(parts))
+	for _, part := range parts {
+		atom := sanitize(part)
+		if atom == "" || atom == "." || atom == ".." {
+			return nil, fmt.Errorf("invalid %s path component %q in %s@%s/%s", field, part, repo, revision, file)
+		}
+		atoms = append(atoms, atom)
+	}
+	return atoms, nil
 }
 
 // sanitize replaces path separators so a malicious pinned name can never
-// traverse out of the cache root.
+// traverse out of the cache root, and doubles "~" so the reserved field marker
+// cannot be produced by a pinned name.
 func sanitize(s string) string {
-	return strings.NewReplacer(string(os.PathSeparator), "_", "/", "_", "\\", "_").Replace(s)
+	s = strings.NewReplacer(string(os.PathSeparator), "_", "/", "_", "\\", "_").Replace(s)
+	return strings.ReplaceAll(s, "~", "~~")
 }

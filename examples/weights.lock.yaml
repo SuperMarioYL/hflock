@@ -10,6 +10,12 @@
 # Glob patterns expand via the Hugging Face file-tree API at verify time
 # (see README "用法" / Usage). This example pins the small metadata files so
 # the offline demo fixture can mirror it byte-for-byte.
+#
+# Revision pins: sync only resumes cached bytes across runs for an immutable
+# full commit id (40-hex SHA-1 or 64-hex SHA-256). Mutable refs such as the
+# branches/tags below are always fetched fresh in full, so pin a commit sha
+# (for example the one `hflock init` resolves) when you want reproducible
+# builds and resumable multi-GB downloads.
 
 version: "0.1.0"
 weights:
